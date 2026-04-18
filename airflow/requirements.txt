@@ -1,0 +1,18 @@
+# Pin Airflow itself to prevent pip from upgrading it
+apache-airflow==2.9.3
+# OpenLineage provider — auto-emits START/COMPLETE/FAIL events from every task
+apache-airflow-providers-openlineage==1.9.1
+
+# Spark ETL (Spark runs on the JVM installed in the Dockerfile)
+pyspark==3.5.1
+
+# TPC-H data generation (used only in scripts/generate_tpch.py / TpchGenerateOperator)
+duckdb==1.0.0
+
+# Zero-copy columnar format for DuckDB → PyArrow → MinIO upload
+pyarrow==16.1.0
+
+# MinIO / S3 upload from the generate script
+boto3==1.34.131
+
+psycopg2-binary==2.9.9

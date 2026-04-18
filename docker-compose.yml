@@ -1,0 +1,340 @@
+# ── Shared Airflow config block ───────────────────────────────────────────────
+# All three Airflow containers (init, webserver, scheduler) inherit these
+# settings via YAML anchor/alias to avoid duplication.
+x-airflow-common: &airflow-common
+  build:
+    context: ./airflow
+    dockerfile: Dockerfile
+  environment: &airflow-env
+    # Core Airflow settings
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://postgres:${POSTGRES_PASSWORD:-postgres}@postgres/airflow_meta
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-46BKJoQYlPPOexq0OhDZnIlNepKFf87WFwLt0nfd3QM=}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+
+    # OpenLineage composite transport — fans events to both our Neo4j consumer
+    # (for NLP/Cypher queries) and Marquez (for the visual lineage UI).
+    AIRFLOW__OPENLINEAGE__TRANSPORT: >-
+      {"type": "composite", "transports": [
+        {"type": "http", "url": "http://ol-consumer:8000", "endpoint": "api/v1/lineage"},
+        {"type": "http", "url": "http://marquez:5000", "endpoint": "api/v1/lineage"}
+      ]}
+    AIRFLOW__OPENLINEAGE__NAMESPACE: tpch-data-product
+
+    # MinIO (S3-compatible) — Iceberg data files land here
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+    MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    MINIO_BUCKET: ${MINIO_BUCKET:-stratum}
+
+    # Nessie Iceberg REST endpoint (Nessie 0.99.0+)
+    ICEBERG_REST_URI: http://nessie:19120/iceberg
+
+    # TPC-H data size: 0.1 ≈ 100 MB, 1 ≈ 1 GB
+    TPCH_SCALE_FACTOR: ${TPCH_SCALE_FACTOR:-0.1}
+
+    # Spark memory — increase if jobs OOM on larger scale factors
+    SPARK_DRIVER_MEMORY:   ${SPARK_DRIVER_MEMORY:-4g}
+    SPARK_EXECUTOR_MEMORY: ${SPARK_EXECUTOR_MEMORY:-4g}
+    SPARK_MEMORY_OVERHEAD: ${SPARK_MEMORY_OVERHEAD:-512m}
+
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags         # DAG files hot-reload
+    - ./airflow/plugins:/opt/airflow/plugins   # Custom operators
+    - ./iceberg:/opt/iceberg                   # Shared catalog + schema module
+    - ./spark:/opt/spark                       # Spark job modules (PYTHONPATH=/opt/spark)
+    - ./scripts:/opt/scripts                   # generate_tpch.py (imported as scripts.generate_tpch)
+    - airflow-logs:/opt/airflow/logs
+
+  depends_on:
+    postgres:
+      condition: service_healthy
+    bootstrap:
+      condition: service_completed_successfully
+
+services:
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  # Single Postgres instance shared between Airflow metadata and Nessie catalog
+  # version store.  init.sql creates both databases on first boot.
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    volumes:
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 5s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  # ── MinIO (S3-compatible object store) ────────────────────────────────────
+  # Replaces Azure ADLS Gen2 for local development.  PyIceberg writes Parquet
+  # data files here via the S3 FileIO.  The console UI is at :9001.
+  minio:
+    image: minio/minio:RELEASE.2024-01-16T16-07-38Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      retries: 10
+    ports:
+      - "9000:9000"   # S3 API — PyIceberg, Nessie, and Airflow connect here
+      - "9001:9001"   # MinIO Console UI — browse warehouse files
+
+  # ── Bootstrap (one-shot) ─────────────────────────────────────────────────
+  # Creates the MinIO warehouse bucket and the three Iceberg medallion
+  # namespaces (bronze, silver, gold) before any Airflow task runs.
+  # Idempotent — safe to re-run on every compose up.
+  bootstrap:
+    build:
+      context: ./infra/bootstrap
+      dockerfile: Dockerfile
+    volumes:
+      - ./infra/bootstrap/bootstrap.sh:/bootstrap.sh:ro
+    entrypoint: ["sh", "/bootstrap.sh"]
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-stratum}
+      NESSIE_URL: http://nessie:19120
+    depends_on:
+      minio:
+        condition: service_healthy
+      nessie:
+        condition: service_healthy
+    restart: on-failure
+
+  # ── Nessie (Iceberg REST Catalog) ─────────────────────────────────────────
+  # Provides version-controlled table metadata (branching, tagging, merging).
+  # Backed by Postgres so catalog state survives container restarts.
+  # PyIceberg clients use: uri=http://nessie:19120/iceberg/
+  nessie:
+    image: ghcr.io/projectnessie/nessie:0.99.0
+    environment:
+      QUARKUS_DATASOURCE_JDBC_URL: jdbc:postgresql://postgres:5432/nessie
+      QUARKUS_DATASOURCE_USERNAME: postgres
+      QUARKUS_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      NESSIE_VERSION_STORE_TYPE: JDBC
+      NESSIE_CATALOG_ENABLED: "true"
+      NESSIE_CATALOG_DEFAULT_WAREHOUSE: warehouse
+      NESSIE_CATALOG_WAREHOUSES__WAREHOUSE__LOCATION: "s3://stratum/warehouse"
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ENDPOINT: "http://minio:9000"
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_PATH_STYLE_ACCESS: "true"
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_REGION: us-east-1
+      # AWS SDK credential chain — picked up by APPLICATION_GLOBAL auth-type
+      # (auth-type set in application.properties; env vars can't set it reliably)
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      JAVA_OPTS_APPEND: "-Dnessie.catalog.service.s3.default-options.auth-type=APPLICATION_GLOBAL"
+    volumes:
+      - ./infra/nessie/application.properties:/home/nessie/config/application.properties:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:19120/api/v2/config"]
+      interval: 10s
+      retries: 10
+    ports:
+      - "19120:19120"
+
+  # ── Neo4j Community Edition (Lineage Knowledge Graph) ─────────────────────
+  # Stores the lineage property graph.  All writes use Cypher MERGE statements
+  # so replaying OpenLineage events is always idempotent.
+  # Browser UI: http://localhost:7474  (neo4j / neo4jpassword)
+  neo4j:
+    image: neo4j:5.15-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neo4jpassword}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*
+      NEO4J_dbms_security_procedures_allowlist: apoc.*
+    volumes:
+      - neo4j-data:/data
+      - ./infra/neo4j:/var/lib/neo4j/import
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p ${NEO4J_PASSWORD:-neo4jpassword} 'RETURN 1' || exit 1"]
+      interval: 15s
+      retries: 10
+    ports:
+      - "7474:7474"   # Neo4j Browser UI
+      - "7687:7687"   # Bolt protocol (driver connections)
+
+  # ── Airflow DB migration + admin user setup (one-shot) ────────────────────
+  airflow-init:
+    <<: *airflow-common
+    command: bash -c "airflow db migrate && airflow users create --username ${AIRFLOW_ADMIN_USER:-admin} --password ${AIRFLOW_ADMIN_PASSWORD:-admin} --firstname Admin --lastname User --role Admin --email admin@stratum.io"
+    restart: on-failure
+
+  # ── Airflow Webserver ─────────────────────────────────────────────────────
+  # DAG trigger UI: http://localhost:8080  (admin / admin)
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      retries: 5
+
+  # ── Airflow Scheduler ─────────────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ── OpenLineage Consumer (ol-consumer) ───────────────────────────────────
+  # FastAPI service that receives OL RunEvents from Airflow and writes the
+  # lineage graph to Neo4j.  Endpoint: POST /api/v1/lineage
+  # Swagger docs: http://localhost:8000/docs
+  ol-consumer:
+    build:
+      context: ./lineage/ol_consumer
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4jpassword}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8000:8000"
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      retries: 5
+
+  # ── NLP Lineage API (nlp-api) ─────────────────────────────────────────────
+  # FastAPI service that accepts natural language questions, generates Cypher
+  # via Groq (Text2Cypher), executes against Neo4j, and returns an answer.
+  # Groq free tier: https://console.groq.com — no credit card required.
+  # Swagger docs: http://localhost:8001/docs
+  nlp-api:
+    build:
+      context: ./lineage/nlp_api
+    environment:
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4jpassword}
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8001:8001"
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 10s
+      retries: 5
+
+  # ── Streamlit Lineage Explorer ────────────────────────────────────────────
+  # Interactive UI with four tabs: Ask Lineage, Graph Explorer, Pipeline Runs,
+  # Dataset Catalogue.  UI: http://localhost:8501
+  streamlit:
+    build:
+      context: ./lineage/ui
+    environment:
+      NLP_API_URL: http://nlp-api:8001
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-neo4jpassword}
+    ports:
+      - "8501:8501"
+    depends_on:
+      nlp-api:
+        condition: service_healthy
+
+  # ── Neo4j graph schema + seed (one-shot) ─────────────────────────────────
+  # Runs schema.cypher (constraints + indexes) and seed.cypher (DataProduct
+  # node) exactly once on first start.  Safe to re-run — all Cypher uses
+  # CREATE CONSTRAINT IF NOT EXISTS or MERGE.
+  neo4j-init:
+    image: neo4j:5.15-community
+    volumes:
+      - ./infra/neo4j:/import
+    entrypoint: >
+      bash -c "
+        until cypher-shell -a bolt://neo4j:7687 -u neo4j -p ${NEO4J_PASSWORD:-neo4jpassword} 'RETURN 1' 2>/dev/null; do
+          echo 'Waiting for Neo4j...'; sleep 3;
+        done &&
+        cypher-shell -a bolt://neo4j:7687 -u neo4j -p ${NEO4J_PASSWORD:-neo4jpassword} -f /import/schema.cypher &&
+        cypher-shell -a bolt://neo4j:7687 -u neo4j -p ${NEO4J_PASSWORD:-neo4jpassword} -f /import/seed.cypher &&
+        echo 'Neo4j initialised.'
+      "
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    restart: on-failure
+
+  # ── Marquez API ───────────────────────────────────────────────────────────
+  # OpenLineage-native lineage backend.  Receives events from Airflow via the
+  # composite transport above and stores them in PostgreSQL.
+  # API docs: http://localhost:5000/api/v1/swagger-ui/index.html
+  marquez:
+    image: marquezproject/marquez:latest
+    environment:
+      MARQUEZ_PORT: 5000
+      MARQUEZ_ADMIN_PORT: 5001
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: marquez
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "5000:5000"   # Marquez REST API
+      - "5001:5001"   # Admin / health
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5001/healthcheck"]
+      interval: 10s
+      retries: 10
+
+  # ── Marquez Web UI ────────────────────────────────────────────────────────
+  # React SPA — namespace switcher, dataset/job lineage DAGs, column lineage.
+  # UI: http://localhost:3000
+  marquez-web:
+    image: marquezproject/marquez-web:latest
+    environment:
+      MARQUEZ_HOST: marquez
+      MARQUEZ_PORT: 5000
+    ports:
+      - "3000:3000"
+    depends_on:
+      marquez:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  minio-data:
+  neo4j-data:
+  airflow-logs:
+
+networks:
+  default:
+    name: stratum-network

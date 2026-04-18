@@ -1,0 +1,73 @@
+# ── Secrets ───────────────────────────────────────────────────────────────────
+.env
+*.key
+*.pem
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+pip-wheel-metadata/
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+.virtualenv/
+
+# ── Pytest / coverage ─────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+
+# ── Spark local runtime artefacts ─────────────────────────────────────────────
+derby.log
+metastore_db/
+spark-warehouse/
+warehouse/
+.ivy2/
+/tmp/
+
+# ── Airflow local logs (written by LocalExecutor when run outside Docker) ─────
+airflow/logs/
+logs/
+
+# ── MinIO / S3 local data ─────────────────────────────────────────────────────
+minio-data/
+*.parquet
+
+# ── Docker volumes materialised on host ──────────────────────────────────────
+postgres-data/
+neo4j-data/
+ollama-data/
+nessie-data/
+
+# ── Editor / OS ───────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+
+# ── Jupyter ───────────────────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ── MyPy / type checkers ──────────────────────────────────────────────────────
+.mypy_cache/
+.dmypy.json
+.pytype/
